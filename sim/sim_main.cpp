@@ -24,11 +24,11 @@
 #include "testbench.h"
 using namespace std;
 
-#include "Vrbzero.h"
+#include "Vtb_rbz.h"
 
-#define DESIGN      rbzero
-#define VDESIGN     Vrbzero
-#define MAIN_TB     Vrbzero_TB
+#define DESIGN      tb_rbz
+#define VDESIGN     Vtb_rbz
+#define MAIN_TB     Vtb_rbz_TB
 #define BASE_TB     TESTBENCH<VDESIGN>
 
 #define HILITE      0b0001'1111
@@ -39,7 +39,7 @@ using namespace std;
 #define USE_DEBUG_OVERLAY
 #define TRACE_STATE_DEBUG  // Trace state is represented visually per each line on-screen.
 #define USE_LEAK_FIXED  // If enabled, modify CMD_VINF to support an extra bit controlling whether LEAK is floating (default) or fixed.
-// #define USE_POV_VIA_SPI_REGS  // If defined, POV access is via spi_registers.v, else it is via pov.v
+#define USE_POV_VIA_SPI_REGS  // If defined, POV access is via spi_registers.v, else it is via pov.v
 //#define STANDBY_RESET // If defined use extra logic to avoid clocking regs during reset (for power saving/stability).
 //#define RESET_TEXTURE_MEMORY // Should there be an explicit reset for local texture memory?
 //#define RESET_TEXTURE_MEMORY_PATTERNED // If defined with RESET_TEXTURE_MEMORY, texture memory reset is a pattern instead of black.
@@ -53,8 +53,8 @@ using namespace std;
 
 //SMELL: These must be set to the same numbers in fixed_point_params.v
 // (or rbz_options.v if it defines ALT_FIXED_POINT_PARAMS):
-#define Qm  11
-#define Qn  11
+#define Qm  12
+#define Qn  12
 //NOTE: Currently these don't have much (or any?) effect over SPI,
 // because the vectors have their own hard-coded ranges.
 
@@ -65,7 +65,7 @@ using namespace std;
 // #define USE_POWER_PINS //NOTE: This is automatically set in the Makefile, now.
 #define INSPECT_INTERNAL //NOTE: This is automatically set in the Makefile, now.
 #ifdef INSPECT_INTERNAL
-  #include "Vrbzero_rbzero.h"       // Needed for accessing "verilator public" stuff in `rbzero`
+  #include "Vtb_rbz_tb_rbz.h"       // Needed for accessing "verilator public" stuff in `tb_rbz`
 #endif
 
 #define FONT_FILE "sim/font-cousine/Cousine-Regular.ttf"
@@ -166,6 +166,7 @@ bool          gAnimateRegisters = false; // If true, do funky stuff with sky/flo
 bool          gGenTex = false; // If true, select generated textures instead of texture memory.
 bool          gInfiniteHeight = false;
 bool          gLeakFixed = false;
+int           gMapMode = 0; // 3b: 0..7
 int           gLeak = 0;
 int           gMouseX, gMouseY;
 int           gColorSky = 0;
@@ -177,6 +178,8 @@ int           gMapDXW = 0;
 int           gMapDYW = 0;
 bool          gMouseYTexV = false;
 double        gMotionMultiplier = 1.0;
+int           gDoorPos = 0;
+int           gTraceWaits = 7;
 #ifdef WINDOWS
 bool          gMouseCapture = true;
 #else
@@ -217,6 +220,8 @@ enum {
   LOCK_MAP,
   LOCK_DEBUG,
   LOCK_TRACE,
+  LOCK_INCPX,
+  LOCK_INCPY,
   LOCK__MAX
 };
 bool gLockInputs[LOCK__MAX] = {0};
@@ -306,6 +311,10 @@ void scale_motion_multiplier(double s) {
   printf("Motion multiplier is now: %lf\n", gMotionMultiplier);
 }
 
+void handle_mouse_wheel_event(int motion) {
+  gDoorPos -= motion;
+}
+
 
 void process_sdl_events() {
   // Event used to receive window close, keyboard actions, etc:
@@ -315,6 +324,8 @@ void process_sdl_events() {
     if (SDL_QUIT == e.type) {
       // SDL quit event (e.g. close window)?
       gQuit = true;
+    } else if (SDL_MOUSEWHEEL == e.type) {
+      handle_mouse_wheel_event(e.wheel.y);
     } else if (SDL_KEYDOWN == e.type) {
       int fn_key = 0;
       switch (e.key.keysym.sym) {
@@ -415,17 +426,22 @@ void process_sdl_events() {
           printf("Funky register animation is %s\n", gAnimateRegisters ? "ON" : "off");
           break;
         case SDLK_BACKSLASH:
-          if (KMOD_SHIFT & e.key.keysym.mod) {
-            #ifdef USE_LEAK_FIXED
+          #ifdef USE_LEAK_FIXED
+            if (KMOD_SHIFT & e.key.keysym.mod) {
               // Shift-backslash: Toggle fixed leak.
               gLeakFixed = !gLeakFixed;
               printf("LEAK mode is %s\n", gLeakFixed ? "FIXED" : "FLOATING");
-            #endif // USE_LEAK_FIXED
-          } else {
-            gInfiniteHeight = !gInfiniteHeight;
-            printf("Infinite height is %s\n", gInfiniteHeight ? "ON" : "off");
-          }
-          break;
+            } else if (KMOD_CTRL & e.key.keysym.mod) {
+              // Ctrl-backslash: Cycle through map mode.
+              gMapMode = (gMapMode + 1) & 0b111;
+              printf("Map mode is %i\n", gMapMode);
+            } else 
+          #endif // USE_LEAK_FIXED
+            {
+              gInfiniteHeight = !gInfiniteHeight;
+              printf("Infinite height is %s\n", gInfiniteHeight ? "ON" : "off");
+            }
+            break;
         case SDLK_v:
           TB->log_vsync = !TB->log_vsync;
           printf("Logging VSYNC %s\n", TB->log_vsync ? "enabled" : "disabled");
@@ -479,12 +495,9 @@ void process_sdl_events() {
           printf("Mouse Y controls TexV: %s\n", gMouseYTexV ? "ON" : "off");
           break;
         case SDLK_f:
-          printf("Stepping by 1 frame is not yet implemented!\n");
+          printf("Frame step: Advancing 1 frame\n");
+          TB->frame_step(1);
           break;
-        case SDLK_KP_8: gMapDX += 1; printf("gMapDX=%d\n", gMapDX); break;
-        case SDLK_KP_2: gMapDX -= 1; printf("gMapDX=%d\n", gMapDX); break;
-        case SDLK_KP_6: gMapDY += 1; printf("gMapDY=%d\n", gMapDY); break;
-        case SDLK_KP_4: gMapDY -= 1; printf("gMapDY=%d\n", gMapDY); break;
         case SDLK_o:
           gSwapMouseXY = !gSwapMouseXY;
           printf("Mouse axes are%s swapped\n", gSwapMouseXY ? "" : " NOT");
@@ -508,6 +521,34 @@ void process_sdl_events() {
             }
             if (hit) {
               printf("Vector scaling: sf = %5.2f  sv = %5.2f\n", gView.sf, gView.sv);
+            }
+            switch (e.key.keysym.sym) {
+              //CTRL+keypad numbers:
+              case SDLK_KP_8: gMapDXW++; if (gMapDXW>7) gMapDXW=0; printf("gMapDXW=%d (wallID)\n", gMapDXW); break;
+              case SDLK_KP_2: gMapDXW--; if (gMapDXW<0) gMapDXW=7; printf("gMapDXW=%d (wallID)\n", gMapDXW); break;
+              case SDLK_KP_6: gMapDYW++; if (gMapDYW>7) gMapDYW=0; printf("gMapDYW=%d (wallID)\n", gMapDYW); break;
+              case SDLK_KP_4: gMapDYW--; if (gMapDYW<0) gMapDYW=7; printf("gMapDYW=%d (wallID)\n", gMapDYW); break;
+              //CTRL+inc_px/y lock:
+              case SDLK_LEFTBRACKET:  gLockInputs[LOCK_INCPX] ^= 1; break;
+              case SDLK_RIGHTBRACKET: gLockInputs[LOCK_INCPY] ^= 1; break;
+            }
+          } else if (KMOD_SHIFT & e.key.keysym.mod) {
+            bool hit = true;
+            switch (e.key.keysym.sym) {
+              case SDLK_PERIOD: gTraceWaits = (gTraceWaits+1) & 0b111;  break;
+              case SDLK_COMMA:  gTraceWaits = (gTraceWaits-1) & 0b111;  break;
+              default: hit = false; break;
+            }
+            if (hit) {
+              printf("WAITS <= %d\n", gTraceWaits);
+            }
+          } else {
+            // Keypad numbers without modifier:
+            switch (e.key.keysym.sym) {
+              case SDLK_KP_8: gMapDX += 1; printf("gMapDX=%d\n", gMapDX); break;
+              case SDLK_KP_2: gMapDX -= 1; printf("gMapDX=%d\n", gMapDX); break;
+              case SDLK_KP_6: gMapDY += 1; printf("gMapDY=%d\n", gMapDY); break;
+              case SDLK_KP_4: gMapDY -= 1; printf("gMapDY=%d\n", gMapDY); break;
             }
           }
           
@@ -671,8 +712,8 @@ void handle_control_inputs(bool prepare, double t) {
     TB->m_core->i_debug_v  = gLockInputs[LOCK_DEBUG]; // Toggle lock with backtick (`)
     TB->m_core->i_debug_m  = gLockInputs[LOCK_MAP] |  keystate[SDL_SCANCODE_TAB ]; // Toggle lock with INSERT key.
     TB->m_core->i_debug_t  = gLockInputs[LOCK_TRACE]; // Toggle lock with T key.
-    TB->m_core->i_inc_px   =                          keystate[SDL_SCANCODE_LEFTBRACKET];
-    TB->m_core->i_inc_py   =                          keystate[SDL_SCANCODE_RIGHTBRACKET];
+    TB->m_core->i_inc_px   = gLockInputs[LOCK_INCPX] | keystate[SDL_SCANCODE_LEFTBRACKET];
+    TB->m_core->i_inc_py   = gLockInputs[LOCK_INCPY] | keystate[SDL_SCANCODE_RIGHTBRACKET];
 #ifndef NO_EXTERNAL_TEXTURES
     TB->m_core->i_gen_tex  = gGenTex;
 #endif // NO_EXTERNAL_TEXTURES
@@ -884,21 +925,31 @@ void update_game_state() {
 
 
 enum {
-  CMD_SKY     = 0,
-  CMD_FLOOR   = 1,
-  CMD_LEAK    = 2,
-  CMD_OTHER   = 3,
-  CMD_VSHIFT  = 4,
-  CMD_VINF    = 5, CMD_VOPTS = 5, // Same command, but depends on USE_LEAK_FIXED.
-  CMD_MAPD    = 6,
-  CMD_TEXADD0 = 7,
-  CMD_TEXADD1 = 8,
-  CMD_TEXADD2 = 9,
-  CMD_TEXADD3 = 10,
+  CMD_SKY       = 0,
+  CMD_FLOOR     = 1,
+  CMD_LEAK      = 2,
+  CMD_OTHER     = 3,
+  CMD_VSHIFT    = 4,
+  CMD_VINF      = 5, CMD_VOPTS = 5, // Same command, but depends on USE_LEAK_FIXED.
+  CMD_MAPD      = 6,
+  CMD_MAPR      = 7,
+  CMD_DOOR0     = 8,
+  CMD_DOOR1     = 9,
+  CMD_DOOR2     = 10,
+  CMD_DOOR3     = 11,
+  CMD_TEXADD0   = 32,
+  CMD_TEXADD1   = 33,
+  CMD_TEXADD2   = 34,
+  CMD_TEXADD3   = 35,
+  CMD_TEXADD4   = 36,
+  CMD_TEXADD5   = 37,
+  CMD_TEXADD6   = 38,
+  CMD_TEXADD7   = 39,
+  CMD_TEXADDENA = 64,
+  CMD_TRCTRL    = 65,
 #ifdef USE_POV_VIA_SPI_REGS
-  CMD_POV     = 11,
+  CMD_POV     = 127,
 #endif // USE_POV_VIA_SPI_REGS
-  CMD__MAX,
 };
 
 
@@ -922,10 +973,39 @@ int update_spi_registers_state() {
   static vector<bool> bits;
   static bool frame_end = true;
 
-  const int first_register = CMD_SKY;
-  const int last_register = CMD__MAX-1;
+  const int SPI_CMD_LEN = 8;
 
-  static int register_counter = first_register;
+  static const int register_set[] = {
+    CMD_SKY,
+    CMD_FLOOR,
+    CMD_LEAK,
+    CMD_OTHER,
+    CMD_VSHIFT,
+    CMD_VINF,
+    CMD_MAPD,
+    CMD_MAPR,
+    CMD_DOOR0,
+    CMD_DOOR1,
+    CMD_DOOR2,
+    CMD_DOOR3,
+    CMD_TEXADD0,
+    CMD_TEXADD1,
+    CMD_TEXADD2,
+    CMD_TEXADD3,
+    CMD_TEXADD4,
+    CMD_TEXADD5,
+    CMD_TEXADD6,
+    CMD_TEXADD7,
+    CMD_TEXADDENA,
+    CMD_TRCTRL,
+    CMD_POV,
+    -1
+  };
+
+  // const int first_register = CMD_SKY;
+  // const int last_register = CMD__MAX-1;
+
+  static int register_counter = 0;
 
   //NOTE: States:
   // 0 = SS and SCLK deasserted.
@@ -950,8 +1030,9 @@ int update_spi_registers_state() {
       {
         bits.clear();
         // Which register are we going to write to now?
-        push_bits_onto_stack(bits, register_counter, 4);
-        switch (register_counter) {
+        int reg_num = register_set[register_counter];
+        push_bits_onto_stack(bits, reg_num, SPI_CMD_LEN);
+        switch (reg_num) {
           case CMD_SKY:
             push_bits_onto_stack(bits, gColorSky, 6);
             break;
@@ -971,6 +1052,7 @@ int update_spi_registers_state() {
           case CMD_VOPTS:
             push_bits_onto_stack(bits, gInfiniteHeight, 1);
             push_bits_onto_stack(bits, gLeakFixed, 1);
+            push_bits_onto_stack(bits, gMapMode, 3);
             break;
 #else // USE_LEAK_FIXED
           case CMD_VINF:
@@ -980,14 +1062,65 @@ int update_spi_registers_state() {
           case CMD_MAPD:
             push_bits_onto_stack(bits, gMapDX, 6);
             push_bits_onto_stack(bits, gMapDY, 6);
-            push_bits_onto_stack(bits, gMapDXW, 2);
-            push_bits_onto_stack(bits, gMapDYW, 2);
+            push_bits_onto_stack(bits, gMapDXW, 3);
+            push_bits_onto_stack(bits, gMapDYW, 3);
+            break;
+          case CMD_MAPR:
+            push_bits_onto_stack(bits, 6,   6); // mapr_ax
+            push_bits_onto_stack(bits, 8,   6); // mapr_ay
+            push_bits_onto_stack(bits, 6+6, 6); // mapr_bx
+            push_bits_onto_stack(bits, 8+10,6); // mapr_by
+            push_bits_onto_stack(bits, 0,   1); // mapr_erase
+            push_bits_onto_stack(bits, 6,   3); // mapr_wall
+            // // This example puts a hole right through the map, allowing for infinite tracing (overflow):
+            // // push_bits_onto_stack(bits, 6,   6); // mapr_ax
+            // // push_bits_onto_stack(bits, 0,   6); // mapr_ay
+            // // push_bits_onto_stack(bits, 12,  6); // mapr_bx
+            // // push_bits_onto_stack(bits, 32,  6); // mapr_by
+            // // push_bits_onto_stack(bits, 1,   1); // mapr_erase
+            // // push_bits_onto_stack(bits, 0,   3); // mapr_wall
+            break;
+          case CMD_DOOR0:
+            push_bits_onto_stack(bits, 8,   6); // X
+            push_bits_onto_stack(bits, 8,   6); // Y
+            push_bits_onto_stack(bits, 1,   3); // Wall ID
+            push_bits_onto_stack(bits, 1,   1); // Use frame
+            push_bits_onto_stack(bits, 0,   8); // pos
+            break;
+          case CMD_DOOR1:
+            push_bits_onto_stack(bits, 6,   6); // X
+            push_bits_onto_stack(bits, 15,  6); // Y
+            push_bits_onto_stack(bits, 2,   3); // Wall ID
+            push_bits_onto_stack(bits, 1,   1); // Use frame
+            push_bits_onto_stack(bits, gDoorPos,  8); // pos
+            break;
+          case CMD_DOOR2:
+            push_bits_onto_stack(bits, 9,   6); // X
+            push_bits_onto_stack(bits, 17,  6); // Y
+            push_bits_onto_stack(bits, 3,   3); // Wall ID
+            push_bits_onto_stack(bits, 0,   1); // NO frame
+            push_bits_onto_stack(bits, gDoorPos,  8); // pos
+            break;
+          case CMD_DOOR3:
+            push_bits_onto_stack(bits, 11,  6); // X
+            push_bits_onto_stack(bits, 14,  6); // Y
+            push_bits_onto_stack(bits, 7,   3); // Wall ID
+            push_bits_onto_stack(bits, 1,   1); // Use frame
+            push_bits_onto_stack(bits, gDoorPos,  8); // pos
             break;
           case CMD_TEXADD0:
           case CMD_TEXADD1:
           case CMD_TEXADD2:
           case CMD_TEXADD3:
-            // NOT IMPLEMENTED yet.
+          case CMD_TEXADD4:
+          case CMD_TEXADD5:
+          case CMD_TEXADD6:
+          case CMD_TEXADD7:
+          case CMD_TEXADDENA:
+            // NOT IMPLEMENTED yet. Not much point until SPI ROM simulation works.
+            break;
+          case CMD_TRCTRL:
+            push_bits_onto_stack(bits, gTraceWaits, 3);
             break;
 #ifdef USE_POV_VIA_SPI_REGS
           case CMD_POV:
@@ -1035,14 +1168,13 @@ int update_spi_registers_state() {
           frame_end = true;
 
           // Select the next register for our next loop:
-
-          if (register_counter++ >= last_register) {
+          register_counter++;
+          if (register_set[register_counter] == -1) {
             // Go back to start.
-            register_counter = first_register;
+            register_counter = 0;
             // Set spi_next_countdown to a big number to inject a pause:
             spi_next_countdown = 1000 + (rand() % 1000);
           }
-
         }
         break;
       }
@@ -1130,11 +1262,20 @@ void update_spi_state() {
 #endif // USE_POV_VIA_SPI_REGS
 
 
+
 int main(int argc, char **argv) {
 
   printf("DEBUG: main() command-line arguments:\n");
   for (int i = 0; i < argc; ++i) {
     printf("%d: [%s]\n", i, argv[i]);
+    if (!strcmp(argv[i], "--ready-start")) {
+      printf("DEBUG: --ready-start specified; turning on common options.\n");
+      gEnableSPI = true;
+      gMouseCapture = true;
+      gGenTex = true;
+      gRotateView = true;
+      gMapMode = 4;
+    }
   }
 
   Verilated::commandArgs(argc, argv);
@@ -1238,7 +1379,74 @@ int main(int argc, char **argv) {
   // }
   printf("Cold start...\n");
 
-  printf("------ NOTE: SPI transmissions are %s. Press E key to toggle.\n", gEnableSPI ? "ENABLED" : "disabled");
+  if (!gEnableSPI) {
+    printf("------ NOTE: SPI transmissions are %s. Press E key to toggle.\n", gEnableSPI ? "ENABLED" : "disabled");
+  }
+
+  printf("Simulator keys:\n\
+  UI/simulator control:                                         \n\
+    ESC:        Quit                                            \n\
+    F12:        Toggle mouse capture                            \n\
+    SPACE:      Pause                                           \n\
+    o:          Toggle mouse axis swap                          \n\
+    p:          Toggle portrait rotation                        \n\
+    g:          Toggle guides                                   \n\
+    h:          Toggle screen paint highlighting                \n\
+    1:          Refresh screen every pixel                      \n\
+    2:          Refresh every line                              \n\
+    3:          Refresh every 10 lines                          \n\
+    4:          Refresh every 80 lines                          \n\
+    5:          Refresh every frame                             \n\
+    6:          Refresh every 3 frames                          \n\
+    8:          Refresh every 8 pixels                          \n\
+    9:          Refresh every 100 pixels                        \n\
+    Keypad +:   Increase refresh quantum by 1000                \n\
+    Keypad -:   Decrease refresh quantum by 1000                \n\
+    v:          VSYNC logging                                   \n\
+    f:          Frame-step                                      \n\
+    x:          Toggle 'examine' mode (not implemented in this version?)\n\
+    s:          Step-examine (not implemented)                  \n\
+    i:          Inspect (not implemented)                       \n\
+  Game state control:                                           \n\
+    W/A/S/D:    Typical player motion keys                      \n\
+    PGUP:       Add 10%% to motion rate                         \n\
+    PGDN:       Sub 10%% from motion rate                       \n\
+  DUT inputs:                                                   \n\
+    F1..F10:    Load preset state (not currently implemented)   \n\
+    F11:        Toggle generated/SPI textures                   \n\
+    r:          Reset signal                                    \n\
+    e:          Toggle SPI transmissions                        \n\
+    y:          Toggle 'Mouse Y => TexV' control mode           \n\
+    t:          Toggle LOCK_TRACE                               \n\
+    `:          Toggle LOCK_DEBUG                               \n\
+    INSERT:     Toggle LOCK_MAP                                 \n\
+    TAB:        Momentary map overlay signal                    \n\
+    (CTRL+) [:  (Toggle lock) inc_px signal                     \n\
+    (CTRL+) ]:  (Toggle lock) inc_py signal                     \n\
+    END:        Turn off all input locks                        \n\
+    Keypad 8:   Map X divider ++                                \n\
+    Keypad 2:   Map X divider --                                \n\
+    Keypad 6:   Map Y divider ++                                \n\
+    Keypad 4:   Map Y divider --                                \n\
+    /:          Toggle funky register animation                 \n\
+    (Shift+) \\: With SHIFT, toggle LEAK 'FIXED'; Without, toggle VINF  \n\
+    CTRL+\\:     Cycle through map modes                        \n\
+    <:          Decrement WAITS                                 \n\
+    >:          Increment WAITS                                 \n\
+  Arrow keys:                                                   \n\
+    Up:         LEAK ++                                         \n\
+    Dn:         LEAK --                                         \n\
+    Shift+Up:   VShift ++                                       \n\
+    Shift+Dn:   VShift --                                       \n\
+    Left:       Turn left                                       \n\
+    Right:      Turn right                                      \n\
+    CTRL+Up:    Facing vector scaler += 0.1                     \n\
+    CTRL+Dn:    Facing vector scaler -= 0.1                     \n\
+    CTRL+Right: VPlane vector scaler += 0.1                     \n\
+    CTRL+Left:  VPlane vector scaler -= 0.1                     \n\
+  TBD:                                                          \n\
+    Modifier keys effect on motion                              \n\
+");
 
   int h = 0;
   int v = 0;

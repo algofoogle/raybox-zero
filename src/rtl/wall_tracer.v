@@ -28,6 +28,7 @@
 
 
 module wall_tracer #(
+  parameter MAP_WALLBITS  = 3, // No. of bits per map cell wall ID.
   parameter MAP_WBITS     = 4,
   parameter MAP_HBITS     = 4,
   parameter HALF_SIZE     = 320   // Half the visible screen width.
@@ -41,13 +42,26 @@ module wall_tracer #(
 
 `ifndef NO_DIV_WALLS
   input [5:0]             mapdx, mapdy, // Map dividers X and Y: 0 means 'none'
-  input [1:0]             mapdxw, mapdyw, // Wall ID for map dividers
+  input [MAP_WALLBITS-1:0] mapdxw, mapdyw, // Wall ID for map dividers
 `endif // NO_DIV_WALLS
+
+`ifdef USE_DOORS
+  // Yosys doesn't support arrayed ports?
+  // input [23:0]            i_doors [0:3],
+  input wire [23:0]       i_doors0,
+  input wire [23:0]       i_doors1,
+  input wire [23:0]       i_doors2,
+  input wire [23:0]       i_doors3,
+`endif // USE_DOORS
+
+`ifdef USE_WAITS_CONFIG
+  input wire [2:0]        i_waits,
+`endif // USE_WAITS_CONFIG
 
   // Interface to map ROM:
   output [MAP_WBITS-1:0]  o_map_col,
   output [MAP_HBITS-1:0]  o_map_row,
-  input [1:0]             i_map_val,
+  input [MAP_WALLBITS-1:0] i_map_val,
 
 `ifdef TRACE_STATE_DEBUG
   output [3:0]            o_state,
@@ -56,12 +70,15 @@ module wall_tracer #(
   // Tracing result, per line:
 `ifndef NO_EXTERNAL_TEXTURES
   // HOT (LIVE) values as they are being calculated. This allows the texture memory to generate its address early
-  // (assuming the trace has actually finished before we get to about hpos==600):
-  output reg [1:0]        o_wall_hot,
+  // (assuming the trace has actually finished before we get to about hpos==600).
+  // We separate these from the outputs below, because the 'hot' outputs can change early,
+  // but the non-hot outputs must not (as they are actively in use for rendering the
+  // line for all 640 pixels).
+  output reg `WALL        o_wall_hot,
   output reg              o_side_hot,
   output reg [5:0]        o_texu_hot,
 `endif // NO_EXTERNAL_TEXTURES
-  output reg [1:0]        o_wall,     // Wall ID that we hit (per map).
+  output reg `WALL        o_wall,     // Wall ID that we hit (per map).
   output reg              o_side,     // Light or dark side?
   output reg [10:0]       o_size,     // Wall half-size.
   output reg [5:0]        o_texu,     // Texture 'u' coordinate (i.e. how far along the wall the hit was).
@@ -71,7 +88,14 @@ module wall_tracer #(
 
 
   reg [2:0] w; // Wait states for heavy combo maths.
+  wire [2:0] waits;
+`ifdef USE_WAITS_CONFIG
+  assign waits = i_waits;
+`else
+  // Use a static default for number of wait states:
   localparam [2:0] WAITS = 7;
+  assign waits = WAITS;
+`endif // !USE_WAITS_CONFIG
 
   localparam `F HALF_SIZE_CLIP = HALF_SIZE[`QMNI:0]<<(`Qn-8); //SMELL: I can't remember what this shift is for.
 
@@ -90,35 +114,25 @@ module wall_tracer #(
 
   // States for getting stepDistX = 1.0/rayDirX:
   localparam SDXPrep      = 0;
-  // localparam SDXWait      = 1;
-  // localparam SDXLoad      = 2;
 
   // States for getting stepDistY = 1.0/rayDirY:
-  localparam SDYPrep      = 3;
-  // localparam SDYWait      = 4;
-  // localparam SDYLoad      = 5;
+  localparam SDYPrep      = 1;
 
   // States for main line trace process:
-  localparam TracePrepX   = 6;
-  localparam TracePrepY   = 7;
-  localparam TraceStep    = 8;
+  localparam TracePrepX   = 2;
+  localparam TracePrepY   = 3;
+  localparam TraceStep    = 4;
 
   // States for wall rendered size reciprocal:
-  localparam SizePrep     = 9;
-  // localparam SizeWait     = 10;
-  // localparam SizeLoad     = 11;
+  localparam SizePrep     = 5;
 
   // States that share the multiplier, for working out texture coordinates stuff:
-  localparam CalcTexU     = 12;
-  localparam CalcTexVInit = 13;
+  localparam CalcTexU     = 6;
+  localparam CalcTexVInit = 7;
 
   // Final trace state, where it waits for hmax before presenting the result:
-  localparam TraceDone    = 15;
-
-  // Symbols representing different data sources for the reciprocal:
-  // localparam [1:0] RCP_RDX    = 2'd0; // rayDirX.
-  // localparam [1:0] RCP_RDY    = 2'd1; // rayDirY.
-  // localparam [1:0] RCP_VDIST  = 2'd2; // vdist.
+  localparam TraceDone    = 8;
+  //NOTE: If changing the highest state number, also update vga_mux.v re trace_state_debug.
 
   reg [3:0] state; //SMELL: Size this according to actual no. of states.
 
@@ -182,7 +196,7 @@ module wall_tracer #(
   wire `F mul_in_a, mul_in_b;
   wire `F2 mul_out;
 
-  reg [1:0] wall;
+  reg `WALL wall;
   reg side;
 
   // Get fractional part [0,1) of where the ray hits the wall,
@@ -192,9 +206,12 @@ module wall_tracer #(
   //NOTE: When wallPartial actually gets used, the inputs to the multiplier (hence driving mul_out)
   // are visualWallDist as the multiplier, with multiplicand being either rayDirX or Y depending on side.
   wire `F wallPartial = `FF(mul_out) + (side ? playerX : playerY);
+  wire [7:0] wallPartialTexU8b = wallPartial[-1:-8]; //NOTE: We get 8 bits of resolution, but *mostly* only use the upper 6.
   wire texu_mirror = side ? ryi : ~rxi;
-  //NOTE: The FSM TraceDone step will use a fractional part of
+  //NOTE: The FSM CalcTexU step will use a fractional part of
   // wallPartial to determine the wall texture offset.
+  wire [7:0] wall_partial_with_flip = wallPartialTexU8b ^ {8{texu_mirror}};
+  //NOTE: wallPartialTexU8b is also used with hit_door_pos to determine door position offset.
 
   //SMELL: Do these need to be signed? They should only ever be positive, anyway.
   // Get integer player position:
@@ -225,17 +242,6 @@ module wall_tracer #(
   // //HACK: Range [6:-9] are enough bits to get the precision and limits we want for distance,
   // // i.e. UQ7.9 allows distance to have 1/512 precision and range of [0,127).
 
-  // Shared reciprocal input source selection; value we want to find the reciprocal of:
-  // reg [1:0] rcp_sel; // This muxes between rayDirX, rayDirY, vdist (or visualWallDist).
-  //SMELL: We probably don't need a reg for this, because we can go by state instead?
-  // wire `F rcp_in =
-  //   (rcp_sel==RCP_RDX) ?  rayDirX :
-  //   (rcp_sel==RCP_RDY) ?  rayDirY :
-  //                         visualWallDist;
-  //{ {PadVdistHi{1'b0}}, vdist, {PadVdistLo{1'b0}} }; //SMELL: Is this necessary or can/should we use visualWallDist directly?
-  // localparam PadVdistHi = `Qm-7;
-  // localparam PadVdistLo = `Qn-9;
-
   reg rcp_start;
   reg `F rcp_in;
 
@@ -244,13 +250,6 @@ module wall_tracer #(
   wire    rcp_done;
   //NOTE: rcp_sat is not needed currently, but we might use it as we improve the design,
   // in order to stop tracing on a given axis?
-  // reciprocal #(.M(`Qm),.N(`Qn)) shared_reciprocal (
-  //   .i_data (rcp_in),
-  //   .i_abs  (1'b1),
-  //   .o_data (rcp_out),
-  //   .o_sat  (rcp_sat)
-  // );
-  // wire [10:0] size = rcp_out[2:-8];
   reg `F size_full;
   wire [10:0] size = size_full[2:-8];
 
@@ -259,6 +258,7 @@ module wall_tracer #(
   `else//!RESET_TO_KNOWN
     wire do_reset = vsync;
   `endif//RESET_TO_KNOWN
+
 
   reciprocal_fsm #(.M(`Qm),.N(`Qn)) rcp_fsm (
     .i_clk    (clk),
@@ -313,14 +313,81 @@ module wall_tracer #(
   // Used to indicate whether X/Y-stepping is the next target:
   wire needStepX = trackDistX < trackDistY; //NOTE: UNSIGNED comparison per def'n of trackX/Ydist.
 
-  // int line_counter; // DEBUG.
+
+`ifdef USE_DOORS
+  reg         is_door;
+  wire        hit_door;
+  wire [7:0]  hit_door_pos;
+  wire [7:0]  wall_partial_door_pos_offset = wallPartialTexU8b - hit_door_pos;
+`else // !USE_DOORS
+  wire        hit_door = 0;
+`endif // USE_DOORS
+  wire `WALL  hit_wall_id;
+  wire        valid_hit;
+
+  wall_id_resolver #(
+    .MAP_WALLBITS (MAP_WALLBITS),
+    .MAP_WBITS    (MAP_WBITS),
+    .MAP_HBITS    (MAP_HBITS)
+  ) wall_id_resolver(
+    // --- Inputs ---
+    // Map cell to resolve:
+    .mapx           (o_map_col), //mapX),
+    .mapy           (o_map_row), //mapY),
+    // Base map cell:
+    .map_cell       (i_map_val),
+`ifndef NO_DIV_WALLS
+    // Parameters from map "dividing walls" registers:
+    .mapdivx        (mapdx[4:0]),  .mapdivx_wall(mapdxw),
+    .mapdivy        (mapdy[4:0]),  .mapdivy_wall(mapdyw),
+`endif // NO_DIV_WALLS
+    // Parameters from "OTHER" cell:
+    .otherx         (otherx[4:0]),
+    .othery         (othery[4:0]),
+`ifdef USE_DOORS
+    // Door registers:
+    .doors0         (i_doors0),
+    .doors1         (i_doors1),
+    .doors2         (i_doors2),
+    .doors3         (i_doors3),
+`endif // USE_DOORS
+
+    // --- Outputs ---
+`ifdef USE_DOORS
+    .o_hit_door     (hit_door),
+    .o_hit_door_pos (hit_door_pos),
+`endif // USE_DOORS
+    .o_hit_wall_id  (hit_wall_id),
+    .o_valid_hit    (valid_hit)
+  );
+
+`ifdef DEBUG_RAY_LINE_COUNTER
+  int line_counter; // DEBUG.
+`endif // DEBUG_RAY_LINE_COUNTER
+
+  wire player_in_trace_cell = (mapX==playerMapX && mapY==playerMapY);
 
   // Hit is not valid if it's in the same map cell as the player, or if it's too close:
-  wire valid_distance = visualWallDist >= MIN_DIST_F && !(mapX==playerMapX && mapY==playerMapY);
+  //SMELL: For doors, we need to ensure the door is fully open before the player can be inside
+  // the map cell (at all). Distance calculation to the wall half-width (which is the door panel)
+  // is not currently supported.
+  wire valid_distance = visualWallDist >= MIN_DIST_F && !player_in_trace_cell;
+
+`ifdef USE_DOORS
+  wire valid_door_distance = (visualWallDist + (side ? (stepDistY>>1) : (stepDistX>>1))) >= MIN_DIST_F && !player_in_trace_cell;
+  wire do_door_check = valid_door_distance && valid_hit && hit_door && !is_door;
+  wire door_plane_hit_x = ((trackDistX - (stepDistX>>1)) < trackDistY) && !side; //@@@ SHOULD ">>" BE ">>>" for both axes?
+  wire door_plane_hit_y = ((trackDistY - (stepDistY>>1)) < trackDistX) && side;
+  wire door_with_frame = wall[7:5]==3'b010 && wall[0]; // Doors are 010x_xxxx, and LSB==1 means it's framed.
+`else // !USE_DOORS
+  wire door_with_frame = 0;
+`endif // USE_DOORS
 
   always @(posedge clk) begin
     if (do_reset) begin
-      // line_counter = 0; // DEBUG.
+`ifdef DEBUG_RAY_LINE_COUNTER
+      line_counter = 0; // DEBUG.
+`endif // DEBUG_RAY_LINE_COUNTER
       // While VSYNC is asserted, reset FSM to start a new frame.
       state <= SDXPrep;
 
@@ -333,12 +400,16 @@ module wall_tracer #(
       // (240 lines above middle). Hence that top line is derived from -vplane*240.
       // However, we don't *need* to waste logic on waiting for that first visible line,
       // so it happens that if we start tracing immediately from the start of VB
-      // (the Veritcal Back porch) which is 33 lines, this is equivalent to starting
+      // (the Vertical Back porch) which is 33 lines, this is equivalent to starting
       // at -vplane*273. However, the trace result always displays on the NEXT line, so
       // we want to jump the gun by 1 line, hence -vplane*272. This happens to need
       // the least logic overall (I think) in order to get a perfectly balanced display.
 
       rcp_start <= 0;
+`ifdef USE_DOORS
+      is_door <= 0;
+`endif // USE_DOORS
+      wall <= 0;
 
       `ifdef RESET_TO_KNOWN
         // Set a known initial state for stuff:
@@ -356,7 +427,6 @@ module wall_tracer #(
         rcp_in <= 0;
         // rcp_sel <= RCP_RDX; // Reciprocal's data source is initially rayDirX.
         visualWallDist <= 0;
-        wall <= 0;
         stepDistX <= 0;
         stepDistY <= 0;
 
@@ -375,6 +445,9 @@ module wall_tracer #(
       `endif//RESET_TO_KNOWN
 
     end else begin
+
+      // BEWARE, if adding more states: mul_in_a/b are sensitive to 'state'.
+
       case (state)
 
         // Get stepDistX from rayDirX:
@@ -401,46 +474,65 @@ module wall_tracer #(
           // Get the cell the player's currently in:
           mapX <= playerMapX;
           mapY <= playerMapY;
-          w <= WAITS; // Makes us linger on the next step (while mul_out settles).
+          w <= waits; // Makes us linger on the next step (while mul_out settles).
           state <= TracePrepY;
         end
 
         TracePrepY: begin
+`ifdef USE_DOORS
+          // This helps set up for rendering a door frame when the player is standing in a door cell...
+          // We do it here because this is when mapX and mapY are known:
+          wall <= (hit_door && hit_wall_id[0]) ? hit_wall_id : 0;
+`endif // USE_DOORS
           if (w!=0) begin
             w <= w - 1;
           end else begin
             //NOTE: track init comes from stepDist, comes from rayDir, comes from rayAddend.
             //NOTE: mul inputs (and hence mul_out) react to 'state'.
             trackDistY <= `FF(mul_out);
-            w <= WAITS; // Makes us linger on the next step (while mul_out settles).
+            w <= waits; // Makes us linger on the next step (while mul_out settles).
             state <= TraceStep;
           end
         end
 
         TraceStep: begin
-`ifndef NO_DIV_WALLS
-          //SMELL: The 'specials' here (other and mapd) are hard-coded for a 32x32 map. Remove hardcoding!
-          if (valid_distance && o_map_col == mapdx[4:0] && mapdx[4:0] != 0) begin
-            // HIT: 'mapdx' stripe.
-            wall <= mapdxw;
+
+`ifdef USE_DOORS
+          if (do_door_check && door_plane_hit_x) begin
+            // Hit X-aligned door plane.
+            is_door <= 1;
+            wall <= hit_wall_id;
+            visualWallDist <= visualWallDist + (stepDistX>>1);
             state <= SizePrep;
-          end else if (valid_distance && o_map_row == mapdy[4:0] && mapdy[4:0] != 0) begin
-            // HIT: 'mapdy' stripe.
-            wall <= mapdyw;
+          end else if (do_door_check && door_plane_hit_y) begin
+            // Hit Y-aligned door plane.
+            is_door <= 1;
+            wall <= hit_wall_id;
+            visualWallDist <= visualWallDist + (stepDistY>>1);
             state <= SizePrep;
           end else
-`endif // NO_DIV_WALLS
-          if (valid_distance && o_map_col == otherx[4:0] && o_map_row == othery[4:0]) begin
-            // HIT: 'other' block.
-            wall <= 0;
-            state <= SizePrep;
-          end else if (valid_distance && i_map_val!=0) begin
-            // HIT: Normal wall.
-            wall <= i_map_val;
+`endif // USE_DOORS
+          if (valid_distance && valid_hit && !hit_door) begin
+            // Hit a wall.
+            if (!door_with_frame) begin
+              // Not a door frame; normal wall texture.
+              wall <= hit_wall_id;
+            end // ...else 'wall' already specifies which door frame to render.
             state <= SizePrep;
           end else begin
             // No hit; still tracing.
-            //SMELL: Can we explicitly set different states to match which trace/step we're doing?
+`ifdef USE_DOORS
+            if (valid_hit && hit_door) begin // && !is_door) begin
+              // Passing *through* a door with a frame.
+              wall <= hit_wall_id; // This determines the door frame.
+            end else begin
+              //@@@ NOTE: If is_door is set at this point, then we should be immediately past a door cell hit, so frame is REQUIRED?
+              // Beyond the door (if there was one).
+              wall <= 0;
+            end
+            is_door <= 0;
+`endif // USE_DOORS
+            // Advance the ray.
             if (needStepX) begin
               mapX <= rxi ? mapX+1'b1 : mapX-1'b1;
               trackDistX <= trackDistX + stepDistX;
@@ -453,8 +545,10 @@ module wall_tracer #(
               side <= 1;
             end
           end
+
         end
 
+        // We get to SizePrep once the nearest hit is found:
         SizePrep: begin
           rcp_in <= visualWallDist;
           rcp_start <= 1;
@@ -468,11 +562,30 @@ module wall_tracer #(
           rcp_start <= 0;
         end else if (rcp_done) begin
           size_full <= rcp_out;
-          texu <= wallPartial[-1:-6] ^ {6{texu_mirror}}; // wallPartial depends on `FF(mul_out).
-          w <= WAITS;
+          w <= waits;
           state <= CalcTexVInit;
+`ifdef USE_DOORS
+          if (is_door) begin
+            if (wallPartialTexU8b < hit_door_pos) begin
+              // Looking through a door's opening...
+              texu <= 0;
+              visualWallDist <= visualWallDist - (side ? (stepDistY>>1) : (stepDistX>>1)); // Step back a bit to resume the trace.
+              state <= TraceStep; // Will default to stepping the ray due to is_door==1 
+            end else begin
+              // Unlike wall textures, doors do not get texu_mirror applied:
+              texu <= wall_partial_door_pos_offset[7:2]; // wallPartial depends on `FF(mul_out). //NOTE: [7:2]; 6 MSB used for texture 0..63
+              // Make sure door frame bit is cleared, as we're rendering the door itself:
+              wall[0] <= 0;
+              //@@@NOTE: Possible hack to fix rendering of door at extremes (i.e. 1-texu under/overflow):
+              // If texu8b==0 or texu8b==255, then set (special)wall=doorframe, and texu=31 -- this will repeat 1 tiny sliver either end of the door that is the same as where it meets the frame.
+            end
+          end else
+`endif // USE_DOORS
+          begin
+            texu <= wall_partial_with_flip[7:2]; // wallPartial depends on `FF(mul_out).
+          end
         end
-        
+
         // This state is used by shmul to determine inputs for calculating o_texVinit:
         CalcTexVInit: begin
           if (w!=0) begin
@@ -491,7 +604,9 @@ module wall_tracer #(
         TraceDone: begin
           // No more work to do, so hang around in this state waiting for hmax...
           if (hmax) begin
-            // line_counter = line_counter + 1; // DEBUG.
+`ifdef DEBUG_RAY_LINE_COUNTER
+            line_counter = line_counter + 1; // DEBUG.
+`endif // DEBUG_RAY_LINE_COUNTER
             // Upon hmax, present our new result and start the next line.
             o_wall <= wall;
             o_size <= size;

@@ -14,12 +14,16 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+# These define things specifically for sims, that files in MAIN_VSOURCES depend on:
+SIM_CONFIG_VSOURCES = \
+	sim/target_defs.v
 
 # Main Verilog sources for our design:
 MAIN_VSOURCES = \
 	src/config/rbz_options.v        \
     src/rtl/fixed_point_params.v	\
     src/rtl/helpers.v				\
+	src/rtl/doors.v 				\
     src/rtl/debug_overlay.v			\
     src/rtl/map_overlay.v			\
     src/rtl/map_rom.v				\
@@ -33,15 +37,16 @@ MAIN_VSOURCES = \
 	src/rtl/wall_tracer.v			\
 	src/rtl/spi_registers.v
 
-# Extra source specific to the simualtion target:
+# Extra source specific to the simulation target (typically the TB top):
 SIM_VSOURCES = \
-	sim/target_defs.v
+	sim/tb_rbz.v
+# sim/texture_rom/W25Q128JVxIM.v
 
 # # Verilog sources used for testing:
 # TEST_VSOURCES = test/dump_vcd.v
 
 # Top Verilog module representing our design:
-TOP = rbzero
+TOP = tb_rbz
 
 # COCOTB_TEST_MODULE = test.test_rbzero
 
@@ -116,30 +121,30 @@ show_results:
 # Simulate our design visually using Verilator, outputting to an SDL2 window.
 #NOTE: All unassigned bits are set to 0:
 sim: $(SIM_EXE)
-	@$(SIM_EXE)
+	@$(SIM_EXE) $(SIM_OPTS)
 
 # Simulate with all unassigned bits set to 1:
 sim_ones: $(SIM_EXE)
-	@$(SIM_EXE) +verilator+rand+reset+1
+	@$(SIM_EXE) $(SIM_OPTS) +verilator+rand+reset+1
 
 # Simulate with unassigned bits fully randomised each time:
 sim_random: $(SIM_EXE)
 	echo "Random seed: " $(RSEED)
-	@$(SIM_EXE) +verilator+rand+reset+2 +verilator+seed+$(RSEED)
+	@$(SIM_EXE) $(SIM_OPTS) +verilator+rand+reset+2 +verilator+seed+$(RSEED)
 
 # Simulate with unassigned bits randomised based on a known seed each time:
 sim_seed: $(SIM_EXE)
 	echo "Random seed: " $(SEED)
-	@$(SIM_EXE) +verilator+rand+reset+2 +verilator+seed+$(SEED)
+	@$(SIM_EXE) $(SIM_OPTS) +verilator+rand+reset+2 +verilator+seed+$(SEED)
 
 # Build main simulation exe:
-$(SIM_EXE): $(SIM_VSOURCES) $(MAIN_VSOURCES) sim/sim_main.cpp sim/main_tb.h sim/testbench.h
+$(SIM_EXE): $(SIM_CONFIG_VSOURCES) $(SIM_VSOURCES) $(MAIN_VSOURCES) sim/sim_main.cpp sim/main_tb.h sim/testbench.h
 	echo $(RSEED)
 	$(VERILATOR) \
 		--Mdir sim/obj_dir \
 		-Isrc/rtl \
 		-Isim \
-		--cc $(SIm_VSOURCES) $(MAIN_VSOURCES) \
+		--cc $(SIM_CONFIG_VSOURCES) $(MAIN_VSOURCES) $(SIM_VSOURCES) \
 		--top-module $(TOP) \
 		--exe --build ../sim/sim_main.cpp \
 		$(CFLAGS) \

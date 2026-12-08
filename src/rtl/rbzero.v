@@ -69,6 +69,14 @@ module rbzero(
 
   // Debug outputs:
   output wire         o_vinf, // Send out a copy of the VINF register, which can help with debugging 'reg' SPI.
+`ifdef DEBUG_POV_PORTS
+  output wire `F      o_playerX,
+  output wire `F      o_playerY,
+  output wire `F      o_facingX,
+  output wire `F      o_facingY,
+  output wire `F      o_vplaneX,
+  output wire `F      o_vplaneY,
+`endif // DEBUG_POV_PORTS
 
   // hpos and vpos are currently supplied so a top module can do dithering,
   // but otherwise they're not really required, or even just bit-0 of each would do:
@@ -78,6 +86,7 @@ module rbzero(
 
   localparam [9:0]  H_VIEW    = 640;
   localparam        HALF_SIZE = H_VIEW/2;
+  localparam        MAP_WALLBITS = 3; // 7 (or 8) wall IDs, for textures.
   localparam        MAP_WBITS = 5; // 32x...
   localparam        MAP_HBITS = 5; // ...32 map
 `ifdef USE_MAP_OVERLAY
@@ -94,11 +103,16 @@ module rbzero(
 `ifndef NO_DIV_WALLS
   wire [5:0]  mapdx         /* verilator public */;
   wire [5:0]  mapdy         /* verilator public */;
-  wire [1:0]  mapdxw        /* verilator public */;
-  wire [1:0]  mapdyw        /* verilator public */;
+  wire [MAP_WALLBITS-1:0]  mapdxw        /* verilator public */;
+  wire [MAP_WALLBITS-1:0]  mapdyw        /* verilator public */;
 `endif // NO_DIV_WALLS
 `ifndef NO_EXTERNAL_TEXTURES
-  wire [23:0] texadd [0:3]  /* verilator public */;
+  //SMELL: Should use MAP_WALLBITS, but then so should a lot of other stuff:
+  wire [23:0] texadd [0:7]  /* verilator public */;
+  wire [7:0] texadd_ena_walls;
+  `ifdef USE_DOORS
+  wire [7:0] texadd_ena_doors;
+  `endif // USE_DOORS
 `endif // NO_EXTERNAL_TEXTURES
   // --- Point-Of-View data, i.e. view vectors: ---
   wire `F playerX /* verilator public */;
@@ -108,7 +122,18 @@ module rbzero(
   wire `F vplaneX /* verilator public */;
   wire `F vplaneY /* verilator public */;
 
+`ifdef DEBUG_POV_PORTS
+  assign o_playerX = playerX;
+  assign o_playerY = playerY;
+  assign o_facingX = facingX;
+  assign o_facingY = facingY;
+  assign o_vplaneX = vplaneX;
+  assign o_vplaneY = vplaneY;
+`endif // DEBUG_POV_PORTS
+
   assign o_vinf = vinf;
+
+  wire [2:0] map_mode; // 0=Classic map; 1=Tweaked map; 2=Funky map; 3=Interesting map. Set in spi_registers.
 
 `ifdef STANDBY_RESET
   wire no_standby = !reset;  // Regs standby mode driven by reset.
@@ -140,14 +165,14 @@ module rbzero(
   //NOTE: If USE_LEAK_FIXED is NOT defined, then spi_registers sets this to const 0.
 
   // --- Row-level ray caster/tracer: ---
-  wire [1:0]  traced_wall;
+  wire `WALL  traced_wall;
   wire        traced_side;
   wire [10:0] traced_size;  // Calculated from traced_vdist, in this module.
   wire [5:0]  traced_texu;  // Texture 'u' coordinate value.
   wire `F     traced_texa;
   wire `F     traced_texVinit;
 `ifndef NO_EXTERNAL_TEXTURES
-  wire [1:0]  wall_hot;
+  wire `WALL  wall_hot;
   wire        side_hot;
   wire [5:0]  texu_hot;
 `endif // NO_EXTERNAL_TEXTURES
@@ -166,7 +191,9 @@ module rbzero(
 
   // At vdist of 1.0, a 64p texture is stretched to 512p, hence texv is 64/512 (>>3) of int(texV).
   //NOTE: Would it be possible to do primitive texture 'filtering' using 50/50 checker dither for texture sub-pixels?
-  row_render row_render(
+  row_render #(
+    .MAP_WALLBITS(MAP_WALLBITS)
+  ) row_render(
     // Inputs:
     .wall     (traced_wall),
     .side     (traced_side),
@@ -189,17 +216,22 @@ module rbzero(
   // This assumes that by the time the SPI sequence starts, the wall slice address
   // is already known, i.e. wall_tracer has determined traced_wall/side/texu,
   // and they're all stable for the remainder of the line...
-  wire [1:0] shifted_wall_id = wall_hot-1'd1;
+  wire wall_id_is_door = (wall_hot[7:5]==3'b010);
+  wire door_frame_bit = wall_hot[0];
+  wire [2:0] wall_id_texadd_index = wall_id_is_door ? wall_hot[3:1] : wall_hot[2:0];
   // Address we'd start reading from if it wasn't for adding the texture addends:
-  wire [23:0] wall_slice_base_address = {9'd0, shifted_wall_id, side_hot, texu_hot, 6'd0};
+  wire [23:0] wall_slice_base_address = {{(11-`WALLBITS){1'b0}}, wall_hot, side_hot, texu_hot, 6'd0};
+  wire use_texadd =
+    (texadd_ena_doors[wall_id_texadd_index] && wall_id_is_door && !door_frame_bit) | //SMELL: Is it a good idea to exclude frames? Prevents 'glow' animation, etc.
+    (texadd_ena_walls[wall_id_texadd_index] && !wall_id_is_door);
   // Actual start address we'll send to the SPI memory to start reading from (i.e. base address offset by texture addend):
-  wire [23:0] wall_slice_start_address = wall_slice_base_address + texadd[shifted_wall_id];
+  wire [23:0] wall_slice_start_address = wall_slice_base_address + (use_texadd ? texadd[wall_id_texadd_index] : 0);
   // Wall slice BASE address pattern (i.e. without addend):
   // ------------------000000 (Covers 0..63 texels in the slice)
   // ------------UUUUUU------ texu (wall slice 0..63)
   // -----------S------------ side 0 or 1
-  // ---------WW------------- Wall ID 0..3
-  // 000000000--------------- Unused (extra address range)
+  // ---WWWWWWWW------------- Wall ID 0..255 (typically only 0x00-0x5F are used)
+  // 000--------------------- Unused (extra address range)
   //NOTE: Each texel is currently 8 bits in the ROM, i.e. 64 bytes per slice,
   // representing 64 pixels. In each byte, the packing is XBGRXBGR, i.e.
   // X---X--- Unused -- io3 input might not always be available as an IO pad.
@@ -325,6 +357,24 @@ module rbzero(
   );
 `endif // USE_POV_VIA_SPI_REGS
 
+`ifdef USE_MAP_RECT
+  wire [5:0]  mapr_ax;
+  wire [5:0]  mapr_ay;
+  wire [5:0]  mapr_bx;
+  wire [5:0]  mapr_by;
+  wire        mapr_erase;
+  wire [2:0]  mapr_wall;
+`endif // USE_MAP_RECT
+
+
+`ifdef USE_DOORS
+  wire [23:0] doors [0:3];
+`endif // USE_DOORS
+
+`ifdef USE_WAITS_CONFIG
+  wire [2:0] waits;
+`endif // USE_WAITS_CONFIG
+
   spi_registers spi_registers(
     .clk      (clk),
     .reset    (reset),
@@ -340,6 +390,7 @@ module rbzero(
     .othery   (othery),
     .vshift   (texv_shift),
     .vinf     (vinf),
+    .map_mode (map_mode),
     .o_leakfixed(leakfixed),
 
 `ifndef NO_DIV_WALLS
@@ -354,6 +405,14 @@ module rbzero(
     .texadd1  (texadd[1]),
     .texadd2  (texadd[2]),
     .texadd3  (texadd[3]),
+    .texadd4  (texadd[4]),
+    .texadd5  (texadd[5]),
+    .texadd6  (texadd[6]),
+    .texadd7  (texadd[7]),
+    .texadd_ena_walls(texadd_ena_walls),
+  `ifdef USE_DOORS
+    .texadd_ena_doors(texadd_ena_doors),
+  `endif // USE_DOORS
 `endif // NO_EXTERNAL_TEXTURES
 
 `ifdef USE_POV_VIA_SPI_REGS
@@ -364,17 +423,50 @@ module rbzero(
     .vplaneX(vplaneX), .vplaneY(vplaneY),
 `endif // USE_POV_VIA_SPI_REGS
 
+`ifdef USE_MAP_RECT
+    .mapr_ax    (mapr_ax),
+    .mapr_ay    (mapr_ay),
+    .mapr_bx    (mapr_bx),
+    .mapr_by    (mapr_by),
+    .mapr_erase (mapr_erase),
+    .mapr_wall  (mapr_wall),
+`endif // USE_MAP_RECT
+
+`ifdef USE_DOORS
+    // .o_doors    (doors), // Yosys doesn't support arrayed ports?
+    .o_doors0   (doors[0]),
+    .o_doors1   (doors[1]),
+    .o_doors2   (doors[2]),
+    .o_doors3   (doors[3]),
+`endif // USE_DOORS
+
+`ifdef USE_WAITS_CONFIG
+    .o_waits    (waits),
+`endif // USE_WAITS_CONFIG
+
     .load_new (visible_frame_end)
   );
 
   // --- Map ROM: ---
   wire [MAP_WBITS-1:0] tracer_map_col;
   wire [MAP_HBITS-1:0] tracer_map_row;
-  wire [1:0] tracer_map_val;
+  wire [MAP_WALLBITS-1:0] tracer_map_val;
   map_rom #(
+    .MAP_WALLBITS(MAP_WALLBITS),
     .MAP_WBITS(MAP_WBITS),
     .MAP_HBITS(MAP_HBITS)
   ) map_rom (
+
+`ifdef USE_MAP_RECT
+    .mapr_ax    (mapr_ax),
+    .mapr_ay    (mapr_ay),
+    .mapr_bx    (mapr_bx),
+    .mapr_by    (mapr_by),
+    .mapr_erase (mapr_erase),
+    .mapr_wall  (mapr_wall),
+`endif // USE_MAP_RECT
+
+    .map_mode(map_mode),
     .i_col(tracer_map_col),
     .i_row(tracer_map_row),
     .o_val(tracer_map_val)
@@ -388,11 +480,22 @@ module rbzero(
   //@@@ This must be eliminated because it's blatant waste.
   wire [MAP_WBITS-1:0] overlay_map_col;
   wire [MAP_HBITS-1:0] overlay_map_row;
-  wire [1:0] overlay_map_val;
+  wire [MAP_WALLBITS-1:0] overlay_map_val;
   map_rom #(
+    .MAP_WALLBITS(MAP_WALLBITS),
     .MAP_WBITS(MAP_WBITS),
     .MAP_HBITS(MAP_HBITS)
   ) map_rom_overlay(
+`ifdef USE_MAP_RECT
+    .mapr_ax    (mapr_ax),
+    .mapr_ay    (mapr_ay),
+    .mapr_bx    (mapr_bx),
+    .mapr_by    (mapr_by),
+    .mapr_erase (mapr_erase),
+    .mapr_wall  (mapr_wall),
+`endif // USE_MAP_RECT
+
+    .map_mode(map_mode),
     .i_col(overlay_map_col),
     .i_row(overlay_map_row),
     .o_val(overlay_map_val)
@@ -401,6 +504,7 @@ module rbzero(
   wire map_en;
   wire [5:0] map_rgb;
   map_overlay #(
+    .MAP_WALLBITS(MAP_WALLBITS),
     .MAP_SCALE(MAP_SCALE),
     .MAP_WBITS(MAP_WBITS),
     .MAP_HBITS(MAP_HBITS)
@@ -415,6 +519,13 @@ module rbzero(
 `ifndef NO_DIV_WALLS
     .i_mapdx(mapdx), .i_mapdy(mapdy),
 `endif // NO_DIV_WALLS
+`ifdef USE_DOORS
+    // .i_doors(doors), // Yosys doesn't support arrayed ports?
+    .i_doors0   (doors[0]),
+    .i_doors1   (doors[1]),
+    .i_doors2   (doors[2]),
+    .i_doors3   (doors[3]),
+`endif // USE_DOORS
     .map_rgb(map_rgb)
   );
 `endif//USE_MAP_OVERLAY
@@ -440,6 +551,7 @@ module rbzero(
 `endif//TRACE_STATE_DEBUG
 
   wall_tracer #(
+    .MAP_WALLBITS(MAP_WALLBITS),
     .MAP_WBITS(MAP_WBITS),
     .MAP_HBITS(MAP_HBITS),
     .HALF_SIZE(HALF_SIZE)
@@ -473,16 +585,26 @@ module rbzero(
     .o_state  (trace_state), //DEBUG.
 `endif//TRACE_STATE_DEBUG
 `ifndef NO_EXTERNAL_TEXTURES
-    .o_wall_hot(wall_hot),
-    .o_side_hot(side_hot),
-    .o_texu_hot(texu_hot),
+    .o_wall_hot       (wall_hot),
+    .o_side_hot       (side_hot),
+    .o_texu_hot       (texu_hot),
 `endif // NO_EXTERNAL_TEXTURES
-    .o_wall   (traced_wall),
-    .o_side   (traced_side),
-    .o_size   (traced_size),
-    .o_texu   (traced_texu),
-    .o_texa   (traced_texa),
-    .o_texVinit(traced_texVinit)
+`ifdef USE_DOORS
+    // .i_doors          (doors), // Yosys doesn't support arrayed ports?
+    .i_doors0         (doors[0]),
+    .i_doors1         (doors[1]),
+    .i_doors2         (doors[2]),
+    .i_doors3         (doors[3]),
+`endif // USE_DOORS
+`ifdef USE_WAITS_CONFIG
+    .i_waits          (waits),
+`endif // USE_WAITS_CONFIG
+    .o_wall           (traced_wall),
+    .o_side           (traced_side),
+    .o_size           (traced_size),
+    .o_texu           (traced_texu),
+    .o_texa           (traced_texa),
+    .o_texVinit       (traced_texVinit)
   );
 
   // --- Combined pixel colour driver/mux: ---
