@@ -261,8 +261,20 @@ module wall_tracer #(
     wire do_reset = vsync;
   `endif//RESET_TO_KNOWN
 
-
+`ifdef USE_SERIAL_MUL
+  wire rcp_mul_start;
+  wire `F rcp_mul_a, rcp_mul_b;
+  reg [3:0] mul_k;                  // digits still to do //QFIX: Enough bits to hold (Qm+Qn)/2?
+  reg signed [32:0] mul_p;          //QFIX: [Qm*2+Qn-1:0]?
+`endif//USE_SERIAL_MUL
   reciprocal_fsm #(.M(`Qm),.N(`Qn)) rcp_fsm (
+`ifdef USE_SERIAL_MUL
+    .o_mul_start (rcp_mul_start),
+    .o_mul_a  (rcp_mul_a),
+    .o_mul_b  (rcp_mul_b),
+    .i_mul_idle (mul_k == 4'd0), //QFIX: Actual mul_k reg width?
+    .i_mul_mid (mul_p[32:11]),  //QFIX: [Qm*2+Qn-1:Qn] ?
+`endif//USE_SERIAL_MUL
     .i_clk    (clk),
     .i_reset  (do_reset), //@@@: SMELL: Should this be do_reset or just reset?
     .i_start  (rcp_start),
@@ -299,8 +311,52 @@ module wall_tracer #(
     // state==CalcTexU or CalcTexVInit:
                           visualWallDist;
 
+`ifndef USE_SERIAL_MUL
+  // Combinatorial multiplier:
   assign mul_out = mul_in_a * mul_in_b;
   //NOTE: Try making these unsigned, since I think we're always going to be using them for non-negative values.
+  wire mul_done = 1'b1; // Dummy version of the signal in the USE_SERIAL_MUL implementation below, for other logic that needs it.
+`else
+  // ---- sequential multiplier (replaces: assign mul_out = mul_in_a * mul_in_b) ----
+  // It starts over whenever the FSM enters one of the four states that use
+  // it, and then holds its product: TraceDone still reads the product that
+  // CalcTexVInit asked for.
+  //QFIX: Many Qm/Qn-dependent fixes throughout the following...
+  wire mul_state = (state==TracePrepX) || (state==TracePrepY) || (state==CalcTexU) || (state==CalcTexVInit);
+  reg [3:0] mul_state_d;            // the state one clock ago
+  wire [3:0] mul_i = mul_k - 4'd1;  // the digit in hand: 10 (top) down to 0
+  reg signed [`Qmnc-1:0] mul_a;     // the operands, taken when the multiply starts
+  reg [`Qmnc-1:0] mul_b;            // shifts left one digit per step
+  wire [1:0] mul_digit = mul_b[`Qmnc-1:`Qmnc-2];
+  wire signed [2:0] mul_sdigit = {(mul_i == 4'd10) & mul_digit[1], mul_digit};   // only the top digit is signed
+  wire signed [24:0] mul_part = mul_a * mul_sdigit;
+  // The tracer's own multiply starts when the state is entered, or, in the
+  // two states that also run a reciprocal, when the reciprocal has finished.
+  reg tr_started;
+  wire fresh = (mul_state_d != state);
+  wire tr_start = mul_state && (fresh || !tr_started) && !rcp_start && rcp_done && (mul_k == 4'd0);
+  wire mul_start = rcp_mul_start || tr_start;
+  wire mul_done = tr_started && !fresh && (mul_k == 4'd0) && !mul_start;
+  always @(posedge clk) begin
+    mul_state_d <= state;
+    if (do_reset) tr_started <= 1'b0;
+    else if (tr_start) tr_started <= 1'b1;
+    else if (fresh) tr_started <= 1'b0;
+    if (do_reset) begin
+      mul_k <= 4'd0; mul_p <= 33'sd0;
+    end else if (mul_start) begin
+      mul_k <= 4'd11; mul_p <= 33'sd0;
+      mul_a <= rcp_mul_start ? rcp_mul_a : mul_in_a;
+      mul_b <= rcp_mul_start ? rcp_mul_b : mul_in_b;
+    end else if (mul_k != 4'd0) begin
+      mul_b <= {mul_b[`Qmnc-3:0], 2'b00};
+      mul_p <= (mul_p <<< 2) + mul_part;
+      mul_k <= mul_k - 4'd1;
+    end
+  end
+  assign mul_out = {{(`Qm){mul_p[32]}}, mul_p};
+  //NOTE: Try making these unsigned, since I think we're always going to be using them for non-negative values.
+`endif
 
   // Map cell we're testing:
   reg `I mapX, mapY;
@@ -467,7 +523,7 @@ module wall_tracer #(
         end
         TracePrepX: if (rcp_start) begin
           rcp_start <= 0;
-        end else if (rcp_done) begin
+        end else if (rcp_done && mul_done) begin //NOTE: mul_done always true (and optimised out) in non-USE_SERIAL_MUL mode.
           stepDistY <= rcp_out;
           //NOTE: track init comes from stepDist, comes from rayDir, comes from rayAddend.
           //NOTE: mul inputs (and hence mul_out) react to 'state'.
@@ -485,11 +541,18 @@ module wall_tracer #(
           // We do it here because this is when mapX and mapY are known:
           wall <= (hit_door && hit_wall_id[0]) ? hit_wall_id : 0;
 `endif // USE_DOORS
+`ifdef USE_SERIAL_MUL
+          if (!mul_done) begin
+            // Do nothing; wait until it's done.
+          end else begin
+            // ...serial multiplier is done so carry on...
+`else//!USE_SERIAL_MUL
           if (w!=0) begin
             w <= w - 1;
           end else begin
             //NOTE: track init comes from stepDist, comes from rayDir, comes from rayAddend.
             //NOTE: mul inputs (and hence mul_out) react to 'state'.
+`endif//USE_SERIAL_MUL
             trackDistY <= `FF(mul_out);
             w <= waits; // Makes us linger on the next step (while mul_out settles).
             state <= TraceStep;
@@ -561,7 +624,7 @@ module wall_tracer #(
         // By changing this we could change one axis of texture resolution or tiling.
         CalcTexU: if (rcp_start) begin
           rcp_start <= 0;
-        end else if (rcp_done) begin
+        end else if (rcp_done && mul_done) begin //NOTE: mul_done always true in non-USE_SERIAL_MUL mode.
           size_full <= rcp_out;
           w <= waits;
           state <= CalcTexVInit;
@@ -589,8 +652,13 @@ module wall_tracer #(
 
         // This state is used by shmul to determine inputs for calculating o_texVinit:
         CalcTexVInit: begin
+`ifdef USE_SERIAL_MUL
+          if (!mul_done) begin
+            // ...
+`else
           if (w!=0) begin
             w <= w - 1;
+`endif
           end else begin
             state <= TraceDone;
             `ifndef NO_EXTERNAL_TEXTURES

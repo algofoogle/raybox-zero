@@ -23,6 +23,26 @@ module reciprocal_fsm #(
   parameter [4:0] M = 12,         // Integer bits, inc. sign.
   parameter       N = 12          // Fractional bits.
 ) (
+`ifdef USE_SERIAL_MUL
+  // Interface to an external, shared serial multiplier.
+  // The reciprocal requires two successive products:
+  //   c = a*b
+  //   f = d*b, where d = 1.0012-c
+  //
+  // o_mul_start requests a multiplication, with its
+  // operands supplied on o_mul_a and o_mul_b.
+  // i_mul_idle indicates completion, and i_mul_mid
+  // supplies the fixed-point portion of the product.
+  // Put another way:
+  // This uses the shared serial multiplier: a one-clock
+  // start with two operands, then wait for it to be idle;
+  // i_mul_mid is the middle of the product.
+  output  wire        o_mul_start,
+  output  wire  `FQMN o_mul_a,
+  output  wire  `FQMN o_mul_b,
+  input   wire        i_mul_idle,
+  input   wire  `FQMN i_mul_mid,
+`endif//USE_SERIAL_MUL
   input   wire        i_clk,
   input   wire        i_reset,
   input   wire        i_start,
@@ -38,9 +58,31 @@ module reciprocal_fsm #(
   wire `FQMN result;
   wire sat;
   reg [2:0] state;
+`ifndef USE_SERIAL_MUL
+  // Simple wait states for combinatorial multiplier:
   localparam [2:0] IDLE=0, WS1=1, WS2=2, WS3=3, DONE=4;
+`else
+  localparam [2:0] IDLE=0, M1S=1, M1W=2, M2S=3, M2W=4;   // first product a*b, then d*b
+  wire `FQMN rcp_a, rcp_b, rcp_d;
+  assign o_mul_start = (state == M1S) || (state == M2S);
+  assign o_mul_a = (state == M1S) ? rcp_a : rcp_d;
+  assign o_mul_b = rcp_b;
+`endif
 
   reciprocal #(.M(M),.N(N)) rcp (
+`ifdef USE_SERIAL_MUL
+    .o_a    (rcp_a),
+    .o_b    (rcp_b),
+    .o_d    (rcp_d),
+    // Both products reuse the same multiplier result.
+    // During M2S, the multiplier captures d (derived
+    // from the first product) before clearing its
+    // accumulator to calculate the second product.
+    // Only the completed second product is used to
+    // capture the final reciprocal result.
+    .i_c    (i_mul_mid),
+    .i_f    (i_mul_mid),
+`endif
     .i_data (operand),
     .i_abs  (i_abs),
     .o_data (result),
@@ -61,12 +103,25 @@ module reciprocal_fsm #(
         o_done <= 0;
         operand <= i_data;
         abs <= i_abs;
+`ifdef USE_SERIAL_MUL
+        state <= M1S;
+`else
         state <= WS1;
+`endif
       end
+`ifdef USE_SERIAL_MUL
+      M1S: state <= M1W;
+      M1W: if (i_mul_idle) state <= M2S;
+      M2S: state <= M2W;
+      M2W: if (i_mul_idle) begin
+        //...
+`else
       WS1: state <= WS2;
       WS2: state <= WS3;
       WS3: state <= DONE;
       DONE: begin
+        //...
+`endif
         o_data <= result;
         o_sat <= sat;
         o_done <= 1;
@@ -83,6 +138,10 @@ module reciprocal #(
   parameter [4:0] M = 12,         // Integer bits, inc. sign.
   parameter       N = 12          // Fractional bits.
 )(
+`ifdef USE_SERIAL_MUL
+  output  wire [M-1:-N]   o_a, o_b, o_d,   // the operands of the two products
+  input   wire [M-1:-N]   i_c, i_f,        // the middle of a*b, and of d*b
+`endif
   input   wire [M-1:-N]   i_data,
   input   wire            i_abs,  // 1=we want the absolute value only.
   output  wire [M-1:-N]   o_data,
@@ -152,22 +211,25 @@ module reciprocal #(
                       unsigned_data >>> (M-lzc_cnt) : // Yes: Scale magnitude down to [0.5,1) range.
                       unsigned_data <<< (lzc_cnt-M);  // No: Scale magnitude up to [0.5,1) range.
 
-  //SMELL: Is there a way to either restrict the multiplier size, or have a 2-step shared multiplier,
-  // so as to make this synth to less logic? Could we even just get away with reduced reciprocal precision?
-
   //NOTE: The following multipliers cannot be treated as constants, which means I think they basically
   // always need to synthesise as FULL multipliers... is there any way around that?
 
   assign a = scale_data;
-
   assign b = n1466 - a;
 
+`ifdef USE_SERIAL_MUL
+  assign o_a = a;
+  assign o_b = b;
+  assign o_d = d;
+
+  assign c = {{M{1'b0}}, i_c, {N{1'b0}}};
+  assign e = {{M{1'b0}}, i_f, {N{1'b0}}};
+`else
   assign c = $signed(a) * $signed(b);
+  assign e = $signed(d) * $signed(b);
+`endif
 
   assign d = n10012 - $signed(c[S:-N]);
-
-  assign e = $signed(d) * $signed(b);
-
   assign f = e[S:-N];
 
   // [M-1:M-2] are the bits that would overflow if multiplied by 4 (i.e. SHL-2):
