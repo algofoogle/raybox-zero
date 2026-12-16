@@ -326,7 +326,7 @@ module spi_registers #(
 
   // Sync /SS; only needs 2 bits because we don't care about edges:
   reg [1:0] ss_buffer;
-  always @(posedge clk) ss_buffer <= (reset ? 2'd0 : {ss_buffer[0], i_ss_n});
+  always @(posedge clk) ss_buffer <= (reset ? 2'b11 : {ss_buffer[0], i_ss_n});
   wire ss_active = ~ss_buffer[1];
 
   // Sync MOSI:

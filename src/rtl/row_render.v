@@ -51,7 +51,7 @@ module row_render #(
       $readmemb("../src/raybox-zero/src/rtl/door_light.mem", door_light);
       $readmemb("../src/raybox-zero/src/rtl/door_shade.mem", door_shade);
       $readmemb("../src/raybox-zero/src/rtl/frame_light.mem", frame_light);
-      $readmemb("../src/raybox-zero/src/rtl//frame_light.mem", frame_shade);
+      $readmemb("../src/raybox-zero/src/rtl/frame_shade.mem", frame_shade);
     `else // !COCOTB_RTL_SIM
       $readmemb({`READMEM_PATH, "door_light.mem"}, door_light);
       $readmemb({`READMEM_PATH, "door_shade.mem"}, door_shade);
