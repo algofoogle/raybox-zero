@@ -9,7 +9,7 @@
 `define USE_POV_VIA_SPI_REGS    // If defined, POV access is via spi_registers.v, else it is via pov.v
 `define USE_MAP_RECT            // If defined, enable SPI registers for controlling a rectangular region of the map (CMD_MAPR)
 `define USE_DOORS               // If defined, enable SPI registers for controlling 4 doors.
-`define USE_SERIAL_MUL          // If defined, use @kdp1965's bit-serial multiplier for general multiplication & especailly reciprocal, to save area/timing budget.
+`define USE_SERIAL_MUL          // If defined, use @kdp1965's bit-serial multiplier for general multiplication & especailly reciprocal, to save area/timing budget. NOTE: Qmnc must be even-numbered.
 // `define USE_WAITS_CONFIG        // (Redundant with USE_SERIAL_MUL) If defined, enable SPI register for configuring reciprocal wait states (otherwise fixed).
 //`define STANDBY_RESET // If defined use extra logic to avoid clocking regs during reset (for power saving/stability).
 //`define RESET_TEXTURE_MEMORY // Should there be an explicit reset for local texture memory?

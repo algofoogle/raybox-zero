@@ -262,16 +262,23 @@ module wall_tracer #(
 `ifdef USE_SERIAL_MUL
   wire rcp_mul_start;
   wire `F rcp_mul_a, rcp_mul_b;
-  reg [3:0] mul_k;                  // digits still to do //QFIX: Enough bits to hold (Qm+Qn)/2?
-  reg signed [32:0] mul_p;          //QFIX: [Qm*2+Qn-1:0]?
+  // Radix-4: two bits per iteration; Qm+Qn must be even.
+  localparam MUL_W = `Qmn;
+  localparam MUL_DIGITS = MUL_W / 2;
+  localparam MUL_KW = $clog2(MUL_DIGITS + 1);
+  // Keep the low Qm+2*Qn bits of the double-width product.
+  localparam MUL_PW = MUL_W + `Qn;
+  localparam [MUL_KW-1:0] MUL_COUNT = MUL_KW'(MUL_DIGITS);
+  reg [MUL_KW-1:0] mul_k;          // digits still to do
+  reg signed [MUL_PW-1:0] mul_p;
 `endif//USE_SERIAL_MUL
   reciprocal_fsm #(.M(`Qm),.N(`Qn)) rcp_fsm (
 `ifdef USE_SERIAL_MUL
     .o_mul_start (rcp_mul_start),
     .o_mul_a  (rcp_mul_a),
     .o_mul_b  (rcp_mul_b),
-    .i_mul_idle (mul_k == 4'd0), //QFIX: Actual mul_k reg width?
-    .i_mul_mid (mul_p[32:11]),  //QFIX: [Qm*2+Qn-1:Qn] ?
+    .i_mul_idle (mul_k == 0),
+    .i_mul_mid (mul_p[MUL_PW-1:`Qn]),
 `endif//USE_SERIAL_MUL
     .i_clk    (clk),
     .i_reset  (do_reset), //@@@: SMELL: Should this be do_reset or just reset?
@@ -319,40 +326,38 @@ module wall_tracer #(
   // It starts over whenever the FSM enters one of the four states that use
   // it, and then holds its product: TraceDone still reads the product that
   // CalcTexVInit asked for.
-  //QFIX: Many Qm/Qn-dependent fixes throughout the following...
   wire mul_state = (state==TracePrepX) || (state==TracePrepY) || (state==CalcTexU) || (state==CalcTexVInit);
   reg [3:0] mul_state_d;            // the state one clock ago
-  wire [3:0] mul_i = mul_k - 4'd1;  // the digit in hand: 10 (top) down to 0
-  reg signed [`Qmnc-1:0] mul_a;     // the operands, taken when the multiply starts
-  reg [`Qmnc-1:0] mul_b;            // shifts left one digit per step
-  wire [1:0] mul_digit = mul_b[`Qmnc-1:`Qmnc-2];
-  wire signed [2:0] mul_sdigit = {(mul_i == 4'd10) & mul_digit[1], mul_digit};   // only the top digit is signed
-  wire signed [24:0] mul_part = mul_a * mul_sdigit;
+  reg signed [MUL_W-1:0] mul_a;     // the operands, taken when the multiply starts
+  reg [MUL_W-1:0] mul_b;            // shifts left one digit per step
+  wire [1:0] mul_digit = mul_b[MUL_W-1:MUL_W-2];
+  wire signed [2:0] mul_sdigit = {(mul_k == MUL_COUNT) & mul_digit[1], mul_digit};   // only the top digit is signed
+  wire signed [MUL_W+2:0] mul_part = mul_a * mul_sdigit;
   // The tracer's own multiply starts when the state is entered, or, in the
   // two states that also run a reciprocal, when the reciprocal has finished.
   reg tr_started;
   wire fresh = (mul_state_d != state);
-  wire tr_start = mul_state && (fresh || !tr_started) && !rcp_start && rcp_done && (mul_k == 4'd0);
+  wire tr_start = mul_state && (fresh || !tr_started) && !rcp_start && rcp_done && (mul_k == 0);
   wire mul_start = rcp_mul_start || tr_start;
-  wire mul_done = tr_started && !fresh && (mul_k == 4'd0) && !mul_start;
+  wire mul_done = tr_started && !fresh && (mul_k == 0) && !mul_start;
   always @(posedge clk) begin
     mul_state_d <= state;
     if (do_reset) tr_started <= 1'b0;
     else if (tr_start) tr_started <= 1'b1;
     else if (fresh) tr_started <= 1'b0;
     if (do_reset) begin
-      mul_k <= 4'd0; mul_p <= 33'sd0;
+      mul_k <= 0; mul_p <= 0;
     end else if (mul_start) begin
-      mul_k <= 4'd11; mul_p <= 33'sd0;
+      mul_k <= MUL_COUNT; mul_p <= 0;
       mul_a <= rcp_mul_start ? rcp_mul_a : mul_in_a;
       mul_b <= rcp_mul_start ? rcp_mul_b : mul_in_b;
-    end else if (mul_k != 4'd0) begin
-      mul_b <= {mul_b[`Qmnc-3:0], 2'b00};
-      mul_p <= (mul_p <<< 2) + mul_part;
-      mul_k <= mul_k - 4'd1;
+    end else if (mul_k != 0) begin
+      mul_b <= {mul_b[MUL_W-3:0], 2'b00};
+      mul_p <= (mul_p <<< 2) + MUL_PW'(mul_part);
+      mul_k <= mul_k - 1'b1;
     end
   end
-  assign mul_out = {{(`Qm){mul_p[32]}}, mul_p};
+  assign mul_out = {{(`Qm){mul_p[MUL_PW-1]}}, mul_p};
   //NOTE: Try making these unsigned, since I think we're always going to be using them for non-negative values.
 `endif
 

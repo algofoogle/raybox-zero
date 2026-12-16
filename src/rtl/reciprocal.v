@@ -158,10 +158,10 @@ module reciprocal #(
   localparam [M-1:-N] n1466  = 1.466 *FSCALER+`ROUNDING_FIX;
   localparam [M-1:-N] n10012 = 1.0012*FSCALER+`ROUNDING_FIX;
 `else
-  localparam [M-1:-N] n1466 = `Qmn'($rtoi(1.466*FSCALER));    // 1.466 in QM.N
+  localparam [M-1:-N] n1466 = (M+N)'($rtoi(1.466*FSCALER));    // 1.466 in QM.N
   // Find raw fixed-point value representing 1.0012:
   // localparam integer nd = 1.0012*(2.0**N);
-  localparam [M-1:-N] n10012 = `Qmn'($rtoi(1.0012*FSCALER));  // 1.0012 in QM.N
+  localparam [M-1:-N] n10012 = (M+N)'($rtoi(1.0012*FSCALER));  // 1.0012 in QM.N
 `endif
 /* verilator lint_on REALCVT */
 
@@ -187,7 +187,10 @@ module reciprocal #(
   output = e * 4;
   */
 
-  wire [4:0]          lzc_cnt, rescale_lzc; //SMELL: These should be sized per M+N; extra bit is for sign?? Is that necessary? See `rescale_data`.
+  localparam LZCW = $clog2(M+N+1);
+  localparam RSW = LZCW + 1;
+  wire [LZCW-1:0]    lzc_cnt;
+  wire signed [RSW-1:0] rescale_lzc;
   wire [S:-N]         a, b, d, f, reci, sat_data, scale_data;
   wire [M*2-1:-N*2]   rescale_data; // Double the size of [S:-N], i.e. size of 2 full fixed-point numbers, i.e. their product.
   wire                sign;
@@ -203,7 +206,7 @@ module reciprocal #(
 
   lzc lzc(.i_data(unsigned_data), .o_lzc(lzc_cnt));
 
-  assign rescale_lzc = $signed(M) - $signed(lzc_cnt); //SMELL: rescale_lzc and lzc_cnt are both 7 bits; could there be a sign problem??
+  assign rescale_lzc = $signed(RSW'(M)) - $signed({1'b0, lzc_cnt});
 
   // Scale input data to be between .5 and 1 for accurate reciprocal result
   assign scale_data =
@@ -222,6 +225,7 @@ module reciprocal #(
   assign o_b = b;
   assign o_d = d;
 
+  // Only the middle M+N product bits are consumed below.
   assign c = {{M{1'b0}}, i_c, {N{1'b0}}};
   assign e = {{M{1'b0}}, i_f, {N{1'b0}}};
 `else
@@ -238,10 +242,10 @@ module reciprocal #(
   // but rather extracted a shifted bit range from `e`.
 
   // Rescale reciprocal by the lzc factor.
-  //NOTE: rescale_lzc[4] is sign bit to determine whether we're scaling up or down to be
+  //NOTE: rescale_lzc[RSW-1] is sign bit to determine whether we're scaling up or down to be
   // back in our original range.
   assign rescale_data =
-    rescale_lzc[4] ?  { {(M+N){1'b0}}, reci} << (~rescale_lzc + 1'b1) :
+    rescale_lzc[RSW-1] ?  { {(M+N){1'b0}}, reci} << $unsigned(-rescale_lzc) :
                       { {(M+N){1'b0}}, reci} >> rescale_lzc;
 
   //Saturation logic
